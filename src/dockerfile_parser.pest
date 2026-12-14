@@ -152,7 +152,10 @@ label_single_quoted_name = { string }
 label_single = { arg_ws ~ (label_single_quoted_name | label_single_name) ~ arg_ws ~ (label_quoted_value | label_value) }
 label = { ^"label" ~ (label_single | (arg_ws ~ label_pair?)+) }
 
-run_heredoc = { heredoc_op ~ arg_ws_maybe ~ heredoc_delim ~ any_eol ~ NEWLINE ~ heredoc_body ~ heredoc_terminator }
+run_heredoc_start = _{ heredoc_op ~ arg_ws_maybe ~ heredoc_delim }
+run_heredoc_end = _{ NEWLINE ~ heredoc_body ~ heredoc_terminator }
+run_heredoc = { run_heredoc_start ~ any_eol ~ run_heredoc_end }
+run_heredoc_script = { SOI ~ run_heredoc_start ~ ws* ~ run_heredoc_end ~ EOI }
 run_shell = { run_heredoc | (any_breakable ~ run_heredoc) | any_breakable }
 run_exec = { string_array }
 
