@@ -9,6 +9,7 @@ use crate::parser::{Pair, Rule};
 use crate::{error::*, SourceType};
 use crate::{parse_string, Span};
 use crate::{CopyFlag, SpannedString};
+use super::copy::parse_heredoc_fields;
 
 /// A Dockerfile [`COPY` instruction][copy].
 ///
@@ -61,25 +62,11 @@ impl AddInstruction {
                 })
             }
             Rule::copy_heredoc => {
-                let mut sources = Vec::new();
-                for inner in field.into_inner() {
-                    match inner.as_rule() {
-                        Rule::copy_flag => flags.push(CopyFlag::from_record(inner)?),
-                        Rule::copy_pathspec => destination = parse_string(&inner)?,
-                        Rule::heredoc_body => sources.push(parse_string(&inner)?),
-                        _ => return Err(unexpected_token(inner)),
-                    }
-                }
-                ensure!(
-                    sources.len() >= 1,
-                    GenericParseError {
-                        message: "copy requires at least one source and a destination"
-                    }
-                );
+                let (flags, sources, destination) = parse_heredoc_fields(field)?;
                 Ok(AddInstruction {
                     span,
                     flags,
-                    sources: sources.into_iter().map(SourceType::FileContents).collect(),
+                    sources,
                     destination,
                 })
             }
