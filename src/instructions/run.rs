@@ -1,7 +1,10 @@
 // (C) Copyright 2019-2020 Hewlett Packard Enterprise Development LP
 
+use std::borrow::Cow;
 use std::convert::TryFrom;
 use std::fmt;
+
+use pest::Parser;
 
 use crate::Span;
 use crate::dockerfile_parser::Instruction;
@@ -131,6 +134,26 @@ impl RunInstruction {
         }
       },
       _ => Err(unexpected_token(field))
+    }
+  }
+
+  /// Returns the script for a standalone heredoc such as `RUN <<EOF`.
+  /// A command on either side of the marker uses the heredoc as input instead.
+  /// The caller chooses the interpreter from the shebang or the active shell.
+  pub fn heredoc_script(&self) -> Option<Cow<'_, str>> {
+    let (command, heredoc) = self.expr.as_shell_with_heredoc()?;
+    if !command.components.is_empty() {
+      return None;
+    }
+
+    let script = DockerfileParser::parse(Rule::run_heredoc_script, &heredoc.content)
+      .ok()?.next()?;
+    let body = script.into_inner().find(|p| p.as_rule() == Rule::heredoc_body)?.as_str();
+    if heredoc.content.starts_with("<<-") {
+      let lines = body.split_inclusive('\n').map(|line| line.trim_start_matches('\t'));
+      Some(Cow::Owned(lines.collect()))
+    } else {
+      Some(Cow::Borrowed(body))
     }
   }
 
@@ -434,6 +457,34 @@ mod tests {
       }.into()
     );
 
+    Ok(())
+  }
+
+  #[test]
+  fn standalone_heredoc_script() -> Result<()> {
+    let input = "RUN --network=none <<'EOF'\n#!/bin/bash\necho $HOME\nEOF\n";
+    let run = parse_single(input, Rule::run)?.into_run().unwrap();
+    assert_eq!(run.heredoc_script().as_deref(), Some("#!/bin/bash\necho $HOME\n"));
+
+    let run = parse_single("RUN <<-EOF\n\tone\n\t\t two\n\tEOF\n", Rule::run)?.into_run().unwrap();
+    assert_eq!(run.heredoc_script().as_deref(), Some("one\n two\n"));
+
+    let run = parse_single("RUN <<EOF\nEOF\n", Rule::run)?.into_run().unwrap();
+    assert_eq!(run.heredoc_script().as_deref(), Some(""));
+    Ok(())
+  }
+
+  #[test]
+  fn heredoc_with_a_command_is_not_a_script() -> Result<()> {
+    for input in &[
+      "RUN cat <<EOF\nhello\nEOF\n",
+      "RUN <<EOF bash\necho hello\nEOF\n",
+      "RUN <<EOF >/tmp/file\nhello\nEOF\n",
+      "RUN echo hello\n",
+    ] {
+      let run = parse_single(input, Rule::run)?.into_run().unwrap();
+      assert_eq!(run.heredoc_script(), None);
+    }
     Ok(())
   }
 
