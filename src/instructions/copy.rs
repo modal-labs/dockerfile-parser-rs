@@ -112,7 +112,10 @@ impl CopyInstruction {
           match inner.as_rule() {
             Rule::copy_flag => flags.push(CopyFlag::from_record(inner)?),
             Rule::copy_pathspec => destination = parse_string(&inner)?,
-            Rule::heredoc_body => sources.push(parse_string(&inner)?),
+            Rule::heredoc_body => sources.push(SpannedString {
+              span: Span::from_pair(&inner),
+              content: inner.as_str().to_owned(),
+            }),
             _ => return Err(unexpected_token(inner))
           }
         }
@@ -437,6 +440,25 @@ mod tests {
       }.into()
     );
 
+    Ok(())
+  }
+
+  #[test]
+  fn copy_heredoc_preserves_leading_quotes_and_backslashes() -> Result<()> {
+    for body in &[
+      "\"\"\"Docstring\"\"\"\nprint(\"hello\")\n",
+      "'single'\n",
+      "`command`\n",
+      "\"\\d+\"\n",
+    ] {
+      let header = "COPY <<'PY' /tmp/example.py\n";
+      let input = format!("{}{}PY\n", header, body);
+      let copy = parse_single(&input, Rule::copy)?.into_copy().unwrap();
+      assert_eq!(copy.sources, vec![SourceType::FileContents(SpannedString {
+        span: Span::new(header.len(), header.len() + body.len()),
+        content: body.to_string(),
+      })]);
+    }
     Ok(())
   }
 
