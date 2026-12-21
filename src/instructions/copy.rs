@@ -56,7 +56,50 @@ impl CopyFlag {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum SourceType {
   FileName(SpannedString),
+  /// Heredoc body with an unquoted delimiter (`<<EOF`). The body is kept as
+  /// written; BuildKit processes escapes and expands variables in it.
   FileContents(SpannedString),
+  /// Heredoc body with a quoted delimiter (`<<"EOF"` or `<<'EOF'`), used
+  /// verbatim.
+  RawFileContents(SpannedString),
+}
+
+/// Parses the children of a COPY/ADD heredoc record into its flags, sources
+/// and destination.
+pub(crate) fn parse_heredoc_fields(
+  record: Pair
+) -> Result<(Vec<CopyFlag>, Vec<SourceType>, SpannedString)> {
+  let mut flags = Vec::new();
+  let mut bodies = Vec::new();
+  let mut destination = None;
+  let mut quoted = false;
+  for inner in record.into_inner() {
+    match inner.as_rule() {
+      Rule::copy_flag => flags.push(CopyFlag::from_record(inner)?),
+      Rule::copy_pathspec => destination = Some(parse_string(&inner)?),
+      Rule::heredoc_quoted => quoted = true,
+      // The body is never unquoted: a leading quote is file content.
+      Rule::heredoc_body => bodies.push(SpannedString {
+        span: Span::from_pair(&inner),
+        content: inner.as_str().to_string(),
+      }),
+      _ => return Err(unexpected_token(inner))
+    }
+  }
+  let destination = destination.ok_or_else(|| Error::GenericParseError {
+    message: "copy requires at least one source and a destination".into()
+  })?;
+  ensure!(
+    !bodies.is_empty(),
+    GenericParseError {
+      message: "copy requires at least one source and a destination"
+    }
+  );
+  let sources = bodies
+    .into_iter()
+    .map(if quoted { SourceType::RawFileContents } else { SourceType::FileContents })
+    .collect();
+  Ok((flags, sources, destination))
 }
 
 /// A Dockerfile [`COPY` instruction][copy].
@@ -107,27 +150,8 @@ impl CopyInstruction {
         })
       },
       Rule::copy_heredoc => {
-        let mut sources = Vec::new();
-        for inner in field.into_inner() {
-          match inner.as_rule() {
-            Rule::copy_flag => flags.push(CopyFlag::from_record(inner)?),
-            Rule::copy_pathspec => destination = parse_string(&inner)?,
-            Rule::heredoc_body => sources.push(parse_string(&inner)?),
-            _ => return Err(unexpected_token(inner))
-          }
-        }
-        ensure!(
-          sources.len() >= 1,
-          GenericParseError {
-            message: "copy requires at least one source and a destination"
-          }
-        );
-        Ok(CopyInstruction {
-          span,
-          flags,
-          sources: sources.into_iter().map(SourceType::FileContents).collect(),
-          destination
-        })
+        let (flags, sources, destination) = parse_heredoc_fields(field)?;
+        Ok(CopyInstruction { span, flags, sources, destination })
       },
       _ => return Err(unexpected_token(field))
     }
@@ -610,6 +634,78 @@ mod tests {
       }.into()
     );
 
+    Ok(())
+  }
+
+  fn heredoc_sources(dockerfile: &str) -> Result<Vec<SourceType>> {
+    Ok(parse_single(dockerfile, Rule::copy)?.into_copy().unwrap().sources)
+  }
+
+  #[test]
+  fn copy_heredoc_body_starting_with_quote_is_content() -> Result<()> {
+    // Bodies that start with a quote are file content, not a quoted string.
+    let sources = heredoc_sources(indoc!(r#"
+      COPY <<EOF /quotefile
+      "quotes in file"
+      EOF
+    "#))?;
+    assert_eq!(sources.len(), 1);
+    match &sources[0] {
+      SourceType::FileContents(s) => assert_eq!(s.content, "\"quotes in file\"\n"),
+      other => panic!("unexpected source {other:?}"),
+    }
+
+    let sources = heredoc_sources(indoc!(r#"
+      COPY <<EOF /doc.py
+      """Docstring with \d escapes."""
+      x = '\n'
+      EOF
+    "#))?;
+    match &sources[0] {
+      SourceType::FileContents(s) => {
+        assert_eq!(s.content, "\"\"\"Docstring with \\d escapes.\"\"\"\nx = '\\n'\n")
+      }
+      other => panic!("unexpected source {other:?}"),
+    }
+
+    let sources = heredoc_sources("COPY <<EOF /single\n'single'\nEOF\n")?;
+    match &sources[0] {
+      SourceType::FileContents(s) => assert_eq!(s.content, "'single'\n"),
+      other => panic!("unexpected source {other:?}"),
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn copy_heredoc_quoted_delimiter_is_raw() -> Result<()> {
+    for delim in ["\"EOF\"", "'EOF'"] {
+      let sources = heredoc_sources(&format!("COPY <<{delim} /raw\n\\$\n\\\\\nEOF\n"))?;
+      match &sources[0] {
+        SourceType::RawFileContents(s) => assert_eq!(s.content, "\\$\n\\\\\n"),
+        other => panic!("unexpected source for {delim}: {other:?}"),
+      }
+    }
+
+    let sources = heredoc_sources("COPY <<EOF /expanded\n\\$\nEOF\n")?;
+    match &sources[0] {
+      SourceType::FileContents(s) => assert_eq!(s.content, "\\$\n"),
+      other => panic!("unexpected source {other:?}"),
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn add_heredoc_quoted_delimiter_is_raw() -> Result<()> {
+    let add = parse_single("ADD <<'EOF' /raw\n\"x\"\nEOF\n", Rule::add)?
+      .into_add()
+      .unwrap();
+    assert_eq!(
+      add.sources,
+      vec![SourceType::RawFileContents(SpannedString {
+        span: Span::new(17, 21),
+        content: "\"x\"\n".to_string(),
+      })]
+    );
     Ok(())
   }
 

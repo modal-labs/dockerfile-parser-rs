@@ -116,11 +116,16 @@ string_array = _{
 heredoc_op = _{ "<<" ~ "-"? }
 heredoc_delim_str = _{ (ASCII_ALPHANUMERIC | "_" | "-" | "." | "/")+ }
 
+// Empty marker emitted when the delimiter is quoted. A quoted delimiter
+// keeps the body verbatim; an unquoted one asks for escape processing and
+// variable expansion, as in a shell.
+heredoc_quoted = { "" }
+
 // allow optional surrounding ' or " on the open form; the PUSHed token is
 // always the unquoted name, so the terminator matches `EOF` not `'EOF'`
 heredoc_delim = _{
-    ("'" ~ PUSH(heredoc_delim_str) ~ "'")
-  | ("\"" ~ PUSH(heredoc_delim_str) ~ "\"")
+    ("'" ~ heredoc_quoted ~ PUSH(heredoc_delim_str) ~ "'")
+  | ("\"" ~ heredoc_quoted ~ PUSH(heredoc_delim_str) ~ "\"")
   | PUSH(heredoc_delim_str)
 }
 // terminator: optional leading tabs (for <<- support) then the POPped name
