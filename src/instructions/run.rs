@@ -134,6 +134,40 @@ impl RunInstruction {
     }
   }
 
+  /// Returns the script when the whole instruction is a heredoc, as in
+  /// `RUN <<EOF`. `<<-` strips the script's leading tabs.
+  ///
+  /// Returns None when there is a command or redirection next to the heredoc,
+  /// as in `RUN cat <<EOF` or `RUN <<EOF sh`: the heredoc is then its input.
+  pub fn inline_script(&self) -> Option<String> {
+    let (command, heredoc) = self.expr.as_shell_with_heredoc()?;
+    // `RUN \` with `<<EOF` on the next line leaves whitespace as the command.
+    if !command.to_string().trim().is_empty() {
+      return None;
+    }
+
+    // The content is the opening line, the body, then the closing delimiter.
+    let (opening, rest) = heredoc.content.split_once('\n')?;
+    let body_len = rest.rfind('\n').map_or(0, |newline| newline + 1);
+    let (body, closing) = rest.split_at(body_len);
+
+    let marker = opening.strip_prefix("<<")?;
+    let (marker, strip_tabs) = match marker.strip_prefix('-') {
+      Some(marker) => (marker, true),
+      None => (marker, false),
+    };
+    let delimiter = closing.trim_start_matches('\t');
+    if marker.trim().trim_matches(['\'', '"']) != delimiter {
+      return None;
+    }
+
+    if strip_tabs {
+      Some(body.split_inclusive('\n').map(|line| line.trim_start_matches('\t')).collect())
+    } else {
+      Some(body.to_string())
+    }
+  }
+
   /// Unpacks this instruction into its inner value if it is a Shell-form
   /// instruction, otherwise returns None.
   pub fn into_shell(self) -> Option<BreakableString> {
@@ -434,6 +468,58 @@ mod tests {
       }.into()
     );
 
+    Ok(())
+  }
+
+  fn inline_script(dockerfile: &str) -> Result<Option<String>> {
+    Ok(parse_single(dockerfile, Rule::run)?.into_run().unwrap().inline_script())
+  }
+
+  #[test]
+  fn inline_script_is_the_heredoc_body() -> Result<()> {
+    for dockerfile in [
+      "RUN <<EOF\necho $HOME\nEOF\n",
+      "RUN <<'EOF'\necho $HOME\nEOF\n",
+      "RUN <<\"EOF\"\necho $HOME\nEOF\n",
+      "RUN << EOF  \necho $HOME\nEOF",
+      "RUN --network=none <<EOF\necho $HOME\nEOF\n",
+      "RUN \\\n  <<EOF\necho $HOME\nEOF\n",
+      "RUN --mount=type=cache,target=/c \\\n  <<EOF\necho $HOME\nEOF\n",
+    ] {
+      assert_eq!(inline_script(dockerfile)?.as_deref(), Some("echo $HOME\n"), "{dockerfile}");
+    }
+
+    assert_eq!(inline_script("RUN <<EOF\nEOF\n")?.as_deref(), Some(""));
+    // Comments, continuations and nested heredocs belong to the script.
+    assert_eq!(
+      inline_script("RUN <<EOF\n#!/bin/sh\ncat <<X \\\n  -\nhi\nX\nEOF\n")?.as_deref(),
+      Some("#!/bin/sh\ncat <<X \\\n  -\nhi\nX\n")
+    );
+    Ok(())
+  }
+
+  #[test]
+  fn inline_script_strips_leading_tabs_only_for_dash() -> Result<()> {
+    assert_eq!(
+      inline_script("RUN <<-EOF\n\tone\n\t\t two\tx\n\tEOF\n")?.as_deref(),
+      Some("one\n two\tx\n")
+    );
+    assert_eq!(inline_script("RUN <<EOF\n\tone\nEOF\n")?.as_deref(), Some("\tone\n"));
+    Ok(())
+  }
+
+  #[test]
+  fn inline_script_is_none_next_to_a_command() -> Result<()> {
+    for dockerfile in [
+      "RUN cat <<EOF\nhello\nEOF\n",
+      "RUN <<EOF sh\necho hello\nEOF\n",
+      "RUN <<EOF > /file\nhello\nEOF\n",
+      "RUN 3<<EOF\nhello\nEOF\n",
+      "RUN echo hello\n",
+      "RUN [\"echo\", \"hello\"]\n",
+    ] {
+      assert_eq!(inline_script(dockerfile)?, None, "{dockerfile}");
+    }
     Ok(())
   }
 
