@@ -48,13 +48,15 @@ single_quoted_inner  = @{ (!("'" | "\\" | "\u{0000}" | "\u{001F}") ~ ANY)* ~ (es
 string = ${ single_quoted_string | double_quoted_string }
 
 // A value that starts with a quoted string and has more text right after it, as
-// in 'it'"'"'s'. The pieces form one value.
+// in 'it'"'"'s'. The pieces form one value. `&string` leaves a value like '\',
+// which is not a `string`, to the unquoted rules.
 joined_single_quoted = _{ "'" ~ (line_continuation | !("'" | NEWLINE) ~ ANY)* ~ "'" }
 joined_double_quoted = _{
   "\"" ~ (line_continuation | "\\" ~ !NEWLINE ~ ANY | !("\"" | "\\" | NEWLINE) ~ ANY)* ~ "\""
 }
 joined_unquoted = _{ "\\" ~ !(ws | NEWLINE) ~ ANY | !("'" | "\"") ~ whitespace }
 joined_value = ${
+  &string ~
   (joined_single_quoted | joined_double_quoted) ~
   (joined_single_quoted | joined_double_quoted | joined_unquoted)*
 }
