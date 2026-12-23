@@ -50,14 +50,20 @@ impl Label {
 
         Rule::label_value => value = Some(parse_string(&field)?),
         Rule::label_quoted_value => {
-          let v = unquote(&clean_escaped_breaks(field.as_str()))
-            .context(UnescapeError)?;
+          let content = match unquote(&clean_escaped_breaks(field.as_str())) {
+            Ok(content) => content,
+            Err(_) => parse_quoted_value(&field)?.to_string(),
+          };
 
           value = Some(SpannedString {
-            content: v,
+            content,
             span: Span::from_pair(&field),
           });
         },
+        Rule::joined_value => value = Some(SpannedString {
+          content: parse_joined_value(&field)?.to_string(),
+          span: Span::from_pair(&field),
+        }),
         Rule::comment => continue,
         _ => return Err(unexpected_token(field))
       }
@@ -230,6 +236,18 @@ mod tests {
       }.into()
     );
 
+    Ok(())
+  }
+
+  #[test]
+  fn label_values() -> Result<()> {
+    for (dockerfile, expected) in [
+      (r#"label foo="a\$b\d""#, r"a$b\d"),
+      (r#"label foo='it'"'"'s'"#, "it's"),
+    ] {
+      let label = parse_single(dockerfile, Rule::label)?.into_label().unwrap();
+      assert_eq!(label.labels[0].value.content, expected, "{dockerfile}");
+    }
     Ok(())
   }
 

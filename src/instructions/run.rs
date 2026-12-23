@@ -438,6 +438,23 @@ mod tests {
   }
 
   #[test]
+  fn run_blank_line_after_continuation() -> Result<()> {
+    for dockerfile in [
+      "RUN a \\\n\n  && b\n",
+      "RUN a \\\n\n\n  # comment\n\n  && b\n",
+      "RUN \\\n\na   && b\n",
+    ] {
+      let run = parse_single(dockerfile, Rule::run)?.into_run().unwrap();
+      assert_eq!(run.into_shell().unwrap().to_string(), "a   && b", "{dockerfile}");
+    }
+
+    // Without a continuation, a blank line ends the instruction.
+    let dockerfile = crate::Dockerfile::parse("FROM alpine\nRUN a\n\nRUN b\n")?;
+    assert_eq!(dockerfile.instructions.len(), 3);
+    Ok(())
+  }
+
+  #[test]
   fn run_heredoc() -> Result<()> {
     assert_eq!(
       parse_single(indoc!(r#"RUN <<EOF

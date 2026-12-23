@@ -47,6 +47,19 @@ single_quoted_inner  = @{ (!("'" | "\\" | "\u{0000}" | "\u{001F}") ~ ANY)* ~ (es
 
 string = ${ single_quoted_string | double_quoted_string }
 
+// A value that starts with a quoted string and has more text right after it, as
+// in 'it'"'"'s'. The pieces form one value.
+joined_single_quoted = _{ "'" ~ (line_continuation | !("'" | NEWLINE) ~ ANY)* ~ "'" }
+joined_double_quoted = _{
+  "\"" ~ (line_continuation | "\\" ~ !NEWLINE ~ ANY | !("\"" | "\\" | NEWLINE) ~ ANY)* ~ "\""
+}
+joined_unquoted = _{ "\\" ~ !(ws | NEWLINE) ~ ANY | !("'" | "\"") ~ whitespace }
+joined_value = ${
+  (joined_single_quoted | joined_double_quoted) ~
+  (joined_single_quoted | joined_double_quoted | joined_unquoted)*
+}
+value_end = _{ arg_ws | NEWLINE | EOI }
+
 // a line continuation, allowing an instruction to continue onto a new line
 line_continuation = _{ "\\" ~ ws* ~ NEWLINE }
 
@@ -75,11 +88,21 @@ any_breakable = ${
     comment_line ~ any_breakable?
   ) | (
     // allow a leading line continuation before any content or comments
-    line_continuation ~ any_breakable
+    continued_breakable
   ) | (
     // ... OR some piece of content, requiring a continuation EXCEPT on the
     // final line
-    any_content ~ (line_continuation ~ any_breakable)?
+    any_content ~ continued_breakable?
+  )
+}
+
+// A line continuation and what follows it. An empty line right after the
+// continuation doesn't end the instruction, nor do the comments and blank lines
+// after that one.
+continued_breakable = _{
+  line_continuation ~ (
+    (NEWLINE ~ (comment_line | empty_line)* ~ any_breakable?) |
+    any_breakable
   )
 }
 
@@ -142,16 +165,21 @@ from_alias_outer = _{ arg_ws ~ ^"as" ~ arg_ws ~ from_alias }
 from = { ^"from" ~ (arg_ws ~ from_flag)* ~ arg_ws ~ from_image ~ from_alias_outer?  }
 
 arg_name = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
-arg_value = ${ any_whitespace }
+// `whitespace*` so that `ARG FOO=` parses as FOO -> ""
+arg_value = ${ whitespace* }
 arg_quoted_value = ${ string }
-arg = { ^"arg" ~ arg_ws ~ arg_name ~ ("=" ~ (arg_quoted_value | arg_value))? }
+arg = {
+  ^"arg" ~ arg_ws ~ arg_name ~
+  ("=" ~ (arg_quoted_value ~ &value_end | joined_value ~ &value_end | arg_quoted_value | arg_value))?
+}
 
 label_name = ${ any_equals }
 label_quoted_name = ${ string }
 label_value = ${ any_whitespace }
 label_quoted_value = ${ string }
 label_pair = {
-  (label_quoted_name | label_name) ~ "=" ~ (label_quoted_value | label_value)
+  (label_quoted_name | label_name) ~ "=" ~
+  (label_quoted_value ~ &value_end | joined_value ~ &value_end | label_quoted_value | label_value)
 }
 label_single_name = { any_equals }
 label_single_quoted_name = { string }
@@ -199,7 +227,10 @@ env_name = ${ (ASCII_ALPHANUMERIC | "_")+ }
 // like any_whitespace but allows zero chars, so `ENV FOO=` parses as FOO -> ""
 env_pair_value = ${ whitespace* }
 env_pair_quoted_value = ${ string }
-env_pair = @{ env_name ~ "=" ~ (env_pair_quoted_value | env_pair_value) }
+env_pair = @{
+  env_name ~ "=" ~
+  (env_pair_quoted_value ~ &value_end | joined_value ~ &value_end | env_pair_quoted_value | env_pair_value)
+}
 env_pairs = { (arg_ws ~ env_pair?)+ }
 env_single_quoted_value = ${ string }
 env_single_value = @{ any_breakable }

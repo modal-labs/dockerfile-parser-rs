@@ -8,9 +8,6 @@ use crate::error::*;
 use crate::parser::{Pair, Rule};
 use crate::util::*;
 
-use enquote::unquote;
-use snafu::ResultExt;
-
 /// An environment variable key/value pair
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct EnvVar {
@@ -52,13 +49,8 @@ fn parse_env_pair(record: Pair) -> Result<EnvVar> {
           BreakableString::new(&field).add_string(&field, field.as_str())
         );
       },
-      Rule::env_pair_quoted_value => {
-        let v = unquote(field.as_str()).context(UnescapeError)?;
-
-        value = Some(
-          BreakableString::new(&field).add_string(&field, v)
-        );
-      },
+      Rule::env_pair_quoted_value => value = Some(parse_quoted_value(&field)?),
+      Rule::joined_value => value = Some(parse_joined_value(&field)?),
       _ => return Err(unexpected_token(field))
     }
   }
@@ -115,13 +107,7 @@ impl EnvInstruction {
       match field.as_rule() {
         Rule::env_name => key = Some(parse_string(&field)?),
         Rule::env_single_value => value = Some(parse_any_breakable(field)?),
-        Rule::env_single_quoted_value => {
-          let v = unquote(field.as_str()).context(UnescapeError)?;
-
-          value = Some(
-            BreakableString::new(&field).add_string(&field, v)
-          );
-        },
+        Rule::env_single_quoted_value => value = Some(parse_quoted_value(&field)?),
         Rule::comment => continue,
         _ => return Err(unexpected_token(field))
       }
@@ -295,9 +281,59 @@ mod tests {
       }.into()
     );
 
-    assert!(Dockerfile::parse(r#"env foo="bar"bar"#).is_err());
-    assert!(Dockerfile::parse(r#"env foo='bar'bar"#).is_err());
+    assert!(Dockerfile::parse(r#"env foo="bar"bar""#).is_err());
+    assert!(Dockerfile::parse(r#"env foo='bar'bar'"#).is_err());
 
+    Ok(())
+  }
+
+  /// The value of the only variable, with literal text in angle brackets.
+  fn env_value(dockerfile: &str) -> Result<String> {
+    let env = parse_single(dockerfile, Rule::env)?.into_env().unwrap();
+    assert_eq!(env.vars.len(), 1, "{dockerfile}");
+    Ok(env.vars[0].value.iter_components().map(|component| match component {
+      BreakableStringComponent::String(s) => s.content.clone(),
+      BreakableStringComponent::Literal(s) => format!("<{}>", s.content),
+      BreakableStringComponent::Comment(_) => String::new(),
+    }).collect())
+  }
+
+  #[test]
+  fn env_quoted_value_with_escapes() -> Result<()> {
+    for (dockerfile, expected) in [
+      // C-style escapes are decoded.
+      (r#"env foo="a\nb""#, "a\nb"),
+      // A value with any other escape follows Docker's rules.
+      (r#"env foo="\d+\.\w""#, r"\d+\.\w"),
+      (r#"env foo "\d+""#, r"\d+"),
+      (r#"env foo='\d$bar'"#, r"\d<$>bar"),
+      (r#"env foo="a\$b $c \${d} \"e\" \\""#, r#"a<$>b $c <$>{d} "e" \"#),
+      ("env foo=\"a \\\n  b\"", "a   b"),
+      ("env foo=\"a \\\n# comment\n\nb\"", "a b"),
+    ] {
+      assert_eq!(env_value(dockerfile)?, expected, "{dockerfile}");
+    }
+
+    let env = parse_single(r#"env foo="a\$b""#, Rule::env)?.into_env().unwrap();
+    assert_eq!(env.vars[0].value.to_string(), "a$b");
+    Ok(())
+  }
+
+  #[test]
+  fn env_joined_value() -> Result<()> {
+    for (dockerfile, expected) in [
+      (r#"env foo='it'"'"'s'"#, "it's"),
+      (r#"env foo="bar"bar"#, "barbar"),
+      (r#"env foo='$a'"$b"$c\$d"#, "<$>a$b$c<$>d"),
+      (r#"env foo="a b"\"c"#, "a b\"c"),
+      ("env foo='a \\\nb'\"c\"", "a bc"),
+    ] {
+      assert_eq!(env_value(dockerfile)?, expected, "{dockerfile}");
+    }
+
+    let env = parse_single(r#"env a='x'"y" b='z w' c=v"#, Rule::env)?.into_env().unwrap();
+    let vars: Vec<_> = env.vars.iter().map(|v| (v.key.as_ref(), v.value.to_string())).collect();
+    assert_eq!(vars, [("a", "xy".into()), ("b", "z w".into()), ("c", "v".into())]);
     Ok(())
   }
 
