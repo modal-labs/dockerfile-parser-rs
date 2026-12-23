@@ -8,6 +8,7 @@ use crate::error::*;
 use crate::parse_string;
 use crate::parser::{Pair, Rule};
 use crate::splicer::Span;
+use crate::util::{parse_joined_value, parse_quoted_value};
 
 /// A Dockerfile [`ARG` instruction][arg].
 ///
@@ -37,7 +38,14 @@ impl ArgInstruction {
     for field in record.into_inner() {
       match field.as_rule() {
         Rule::arg_name => name = Some(parse_string(&field)?),
-        Rule::arg_quoted_value => value = Some(parse_string(&field)?),
+        Rule::arg_quoted_value => value = Some(SpannedString {
+          span: Span::from_pair(&field),
+          content: parse_quoted_value(&field)?.to_string(),
+        }),
+        Rule::joined_value => value = Some(SpannedString {
+          span: Span::from_pair(&field),
+          content: parse_joined_value(&field)?.to_string(),
+        }),
         Rule::arg_value => value = Some(parse_string(&field)?),
         Rule::comment => continue,
         _ => return Err(unexpected_token(field))
@@ -129,9 +137,27 @@ mod tests {
       }.into()
     );
 
-    assert!(Dockerfile::parse(r#"arg foo="bar"bar"#).is_err());
-    assert!(Dockerfile::parse(r#"arg foo='bar'bar"#).is_err());
+    assert!(Dockerfile::parse(r#"arg foo="bar"bar""#).is_err());
+    assert!(Dockerfile::parse(r#"arg foo='bar'bar'"#).is_err());
 
+    Ok(())
+  }
+
+  #[test]
+  fn arg_values() -> Result<()> {
+    for (dockerfile, expected) in [
+      ("arg foo", None),
+      ("arg foo=", Some("")),
+      (r#"arg foo="""#, Some("")),
+      (r#"arg foo="a\$b\d""#, Some(r"a$b\d")),
+      (r#"arg foo='it'"'"'s'"#, Some("it's")),
+    ] {
+      let arg = parse_single(dockerfile, Rule::arg)?.into_arg().unwrap();
+      assert_eq!(arg.value.as_ref().map(|v| v.as_ref()), expected, "{dockerfile}");
+    }
+
+    // An empty value doesn't take in the next line.
+    assert_eq!(Dockerfile::parse("ARG foo=\nFROM alpine\n")?.instructions.len(), 2);
     Ok(())
   }
 }

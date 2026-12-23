@@ -7,6 +7,8 @@ use crate::parser::*;
 use crate::splicer::Span;
 
 use enquote::unquote;
+use lazy_static::lazy_static;
+use regex::Regex;
 use snafu::ResultExt;
 
 /// Given a node ostensibly containing a string array, returns an unescaped
@@ -51,6 +53,85 @@ pub(crate) fn parse_string(field: &Pair) -> Result<SpannedString> {
 /// This should be used to clean any input from the any_breakable rule
 pub(crate) fn clean_escaped_breaks(s: &str) -> String {
   s.replace("\\\n", "")
+}
+
+/// Unquotes the value of an `ARG`, `ENV` or `LABEL`.
+///
+/// `enquote` decodes C-style escapes such as `\n` and rejects the ones it doesn't
+/// know. A value it rejects is read by Docker's rules instead; see
+/// [`parse_docker_word`].
+pub(crate) fn parse_quoted_value(field: &Pair) -> Result<BreakableString> {
+  match unquote(field.as_str()) {
+    Ok(content) => Ok(BreakableString::new(field).add_string(field, content)),
+    Err(source) => parse_docker_word(field)
+      .ok_or(source)
+      .context(UnescapeError),
+  }
+}
+
+/// Parses a value made of quoted and unquoted pieces, as in `'it'"'"'s'`.
+pub(crate) fn parse_joined_value(field: &Pair) -> Result<BreakableString> {
+  parse_docker_word(field).ok_or_else(|| Error::GenericParseError {
+    message: format!("unterminated quote in {}", field.as_str()),
+  })
+}
+
+/// Removes the quotes and escapes from a value the way Docker does:
+///
+/// - in single quotes, every character stands for itself
+/// - in double quotes, a backslash escapes only `"`, `$` and `\`, and is kept
+///   before anything else
+/// - outside quotes, a backslash escapes any character
+///
+/// Text in which `$` must not be expanded becomes a
+/// [`BreakableStringComponent::Literal`]. Returns None if a quote is not closed.
+fn parse_docker_word(field: &Pair) -> Option<BreakableString> {
+  lazy_static! {
+    // A line continuation, with any blank and comment lines after it.
+    static ref CONTINUATION: Regex =
+      Regex::new(r"(^|[^\\])\\[ \t]*\r?\n(?:[ \t]*(?:#[^\n]*)?\r?\n)*").unwrap();
+  }
+  let word = CONTINUATION.replace_all(field.as_str(), "$1");
+
+  let mut pieces: Vec<(bool, String)> = Vec::new();
+  let mut push = |literal: bool, c: char| match pieces.last_mut() {
+    Some((last, text)) if *last == literal => text.push(c),
+    _ => pieces.push((literal, c.to_string())),
+  };
+
+  let mut quote = None;
+  let mut chars = word.chars();
+  while let Some(c) = chars.next() {
+    match (quote, c) {
+      (Some(q), c) if c == q => quote = None,
+      (Some('\''), c) => push(c == '$', c),
+      (None, '\'') | (None, '"') => quote = Some(c),
+      (_, '\\') => match chars.next() {
+        Some(escaped) => {
+          if quote.is_some() && !matches!(escaped, '"' | '$' | '\\') {
+            push(false, '\\');
+          }
+          push(escaped == '$', escaped);
+        },
+        None => push(false, '\\'),
+      },
+      (_, c) => push(false, c),
+    }
+  }
+  if quote.is_some() {
+    return None;
+  }
+
+  let mut value = BreakableString::new(field);
+  for (literal, content) in pieces {
+    let piece = SpannedString { span: field.into(), content };
+    value = value.add(if literal {
+      BreakableStringComponent::Literal(piece)
+    } else {
+      BreakableStringComponent::String(piece)
+    });
+  }
+  Some(value)
 }
 
 /// A string that may be broken across many lines or an array of strings.
@@ -162,6 +243,9 @@ impl fmt::Display for SpannedString {
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Clone)]
 pub enum BreakableStringComponent {
   String(SpannedString),
+  /// Text that is not subject to variable expansion, such as the `$` of an
+  /// `ENV` value's `\$`.
+  Literal(SpannedString),
   Comment(SpannedComment),
 }
 
@@ -211,8 +295,11 @@ pub struct BreakableString {
 impl fmt::Display for BreakableString {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     for component in &self.components {
-      if let BreakableStringComponent::String(s) = &component {
-        write!(f, "{}", s.content)?;
+      match component {
+        BreakableStringComponent::String(s) | BreakableStringComponent::Literal(s) => {
+          write!(f, "{}", s.content)?;
+        },
+        BreakableStringComponent::Comment(_) => {},
       }
     }
 
